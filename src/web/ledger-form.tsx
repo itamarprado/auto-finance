@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { dateInBrasilia } from '../domain/date.ts'
-import { parseBrlCents } from '../domain/money.ts'
+import { formatBrlCents, parseBrlCents } from '../domain/money.ts'
 import type { AccountInput, CardInput, EntryInput, HolderInput, LedgerCatalog } from '../server/database/ledger.ts'
 
 export type LedgerSection = 'entries' | 'holders' | 'accounts' | 'cards'
+export type CatalogSection = Exclude<LedgerSection, 'entries'>
+export type CatalogRecord = LedgerCatalog[CatalogSection][number]
 type NewRecord = HolderInput | AccountInput | CardInput | EntryInput
 
 export const sectionLabels = { entries: 'Extrato', holders: 'Titulares', accounts: 'Contas', cards: 'Cartões' }
@@ -49,18 +51,42 @@ function recordFromForm(data: FormData, section: LedgerSection, id: string): New
   }
 }
 
-export function LedgerForm({ section, catalog, dismiss, save }: {
+const catalogEditLabels = { holders: 'Editar titular', accounts: 'Editar conta', cards: 'Editar cartão' }
+
+function moneyInput(cents: string) {
+  return formatBrlCents(cents).replace(/^(-?)R\$\s+/, '$1').replaceAll('.', '')
+}
+
+export function LedgerForm({ section, catalog, dismiss, save, edit }: {
   section: LedgerSection
   catalog: LedgerCatalog
   dismiss: () => void
-  save: (record: NewRecord) => Promise<void>
+  save: (record: object) => Promise<void>
+  edit?: CatalogRecord
 }) {
   const [kind, setKind] = useState<EntryInput['kind']>(catalog.accounts.length ? 'expense' : 'purchase')
   const instruments = kind === 'purchase' ? catalog.cards : catalog.accounts
+  const editingAccount = edit && 'openingBalanceCents' in edit ? edit : undefined
+  const editingCard = edit && 'closingDay' in edit ? edit : undefined
+
+  async function submit(fields: FormData, id: string) {
+    const record = recordFromForm(fields, section, edit?.id ?? id)
+    if (!edit) return save(record)
+    const previous = new Map(Object.entries(edit))
+    const changes = Object.fromEntries(Object.entries(record).flatMap(([key, value]) => {
+      if (key === 'id' || key === 'kind') return []
+      const next = value ?? null
+      const before = previous.get(key)
+      const comparable = key === 'openingBalanceCents' || key === 'limitCents' ? Number(before) : before
+      return next === comparable ? [] : [[key, next]]
+    }))
+    if (!Object.keys(changes).length) { dismiss(); return }
+    return save(changes)
+  }
 
   return (
-    <RecordDialog title={formLabels[section]} dismiss={dismiss}
-      save={(fields, id) => save(recordFromForm(fields, section, id))}>
+    <RecordDialog title={edit && section !== 'entries' ? catalogEditLabels[section] : formLabels[section]} dismiss={dismiss}
+      save={submit}>
         {section === 'entries' ? (
           <>
             <label>Descrição<input name="description" maxLength={160} required /></label>
@@ -84,36 +110,42 @@ export function LedgerForm({ section, catalog, dismiss, save }: {
           </>
         ) : (
           <>
-            <label>Nome<input name="name" maxLength={120} required /></label>
+            <label>Nome<input name="name" maxLength={120} defaultValue={edit?.name} required /></label>
             {section !== 'holders' && <label>Titular
-              <select name="holderId" defaultValue="" required>
+              <select name="holderId" defaultValue={edit && 'holderId' in edit ? edit.holderId : ''} required>
                 <option value="" disabled>Selecione</option>
                 {catalog.holders.map((holder) => <option key={holder.id} value={holder.id}>{holder.name}</option>)}
               </select>
             </label>}
             {section === 'accounts' && (
               <>
-                <label>Tipo de conta<select name="kind"><option value="bank">Conta bancária</option><option value="cash">Carteira</option></select></label>
+                <label>Tipo de conta<select name="kind" defaultValue={editingAccount?.kind} disabled={!!editingAccount}>
+                  <option value="bank">Conta bancária</option><option value="cash">Carteira</option>
+                </select></label>
                 <div className="ledger-fields">
-                  <label>Saldo inicial em reais<input name="openingBalance" inputMode="decimal" defaultValue="0,00" required /></label>
-                  <label>Data do saldo inicial<input type="date" name="openingDate" defaultValue={dateInBrasilia()} required /></label>
+                  <label>Saldo inicial em reais<input name="openingBalance" inputMode="decimal"
+                    defaultValue={editingAccount ? moneyInput(editingAccount.openingBalanceCents) : '0,00'} required /></label>
+                  <label>Data do saldo inicial<input type="date" name="openingDate" defaultValue={editingAccount?.openingDate ?? dateInBrasilia()} required /></label>
                 </div>
-                <label className="ledger-checkbox"><input type="checkbox" name="includeInBalance" defaultChecked /> Incluir no saldo consolidado</label>
+                <label className="ledger-checkbox"><input type="checkbox" name="includeInBalance"
+                  defaultChecked={editingAccount?.includeInBalance ?? true} /> Incluir no saldo consolidado</label>
               </>
             )}
             {section === 'cards' && (
               <>
                 <label>Conta pagadora
-                  <select name="paymentAccountId" defaultValue="">
+                  <select name="paymentAccountId" defaultValue={editingCard?.paymentAccountId ?? ''}>
                     <option value="">Sem vínculo</option>
                     {catalog.accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
                   </select>
                 </label>
                 <div className="ledger-fields">
-                  <label>Final do cartão (opcional)<input name="lastFour" inputMode="numeric" pattern="[0-9]{4}" maxLength={4} placeholder="4 dígitos" /></label>
-                  <label>Limite em reais<input name="limit" inputMode="decimal" defaultValue="0,00" required /></label>
-                  <label>Dia de fechamento<input type="number" name="closingDay" min={1} max={31} required /></label>
-                  <label>Dia de vencimento<input type="number" name="dueDay" min={1} max={31} required /></label>
+                  <label>Final do cartão (opcional)<input name="lastFour" inputMode="numeric" pattern="[0-9]{4}" maxLength={4}
+                    placeholder="4 dígitos" defaultValue={editingCard?.lastFour ?? ''} /></label>
+                  <label>Limite em reais<input name="limit" inputMode="decimal"
+                    defaultValue={editingCard ? moneyInput(editingCard.limitCents) : '0,00'} required /></label>
+                  <label>Dia de fechamento<input type="number" name="closingDay" min={1} max={31} defaultValue={editingCard?.closingDay} required /></label>
+                  <label>Dia de vencimento<input type="number" name="dueDay" min={1} max={31} defaultValue={editingCard?.dueDay} required /></label>
                 </div>
               </>
             )}

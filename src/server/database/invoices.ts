@@ -184,22 +184,24 @@ export async function getInvoices(prisma: PrismaClient, workspaceId: string, cyc
 
 export async function addInstallment(prisma: PrismaClient, workspaceId: string, input: InstallmentInput): Promise<boolean> {
   if (input.amountCents < input.installmentCount) throw new FinancialInputError('Cada parcela precisa ter pelo menos um centavo.')
-  const [cycle] = await prisma.$queryRaw<{ cycle: string }[]>`
-    SELECT to_char(auto_finance.purchase_cycle(${input.occurredOn}::date, closing_day), 'YYYY-MM-DD') AS cycle
-    FROM auto_finance.cards WHERE workspace_id = ${workspaceId}::uuid AND id = ${input.cardId}::uuid
-  `
-  if (!cycle) throw new FinancialInputError('Selecione um cartão deste espaço financeiro.')
-  const firstCycle = input.firstCycle ?? cycle.cycle
-  if (firstCycle < cycle.cycle) throw new FinancialInputError('A primeira parcela precisa estar no ciclo da compra ou em um ciclo posterior.')
-  const { count } = await prisma.cardInstallmentPlan.createMany({
-    data: {
-      workspaceId, id: input.id, cardId: input.cardId, description: input.description.trim(),
-      totalCents: BigInt(input.amountCents), installmentCount: input.installmentCount,
-      purchasedOn: sqlDate(input.occurredOn), firstCycle: sqlDate(firstCycle),
-    },
-    skipDuplicates: true,
+  return withFinancialLock(prisma, workspaceId, async (transaction) => {
+    const [cycle] = await transaction.$queryRaw<{ cycle: string }[]>`
+      SELECT to_char(auto_finance.purchase_cycle(${input.occurredOn}::date, closing_day), 'YYYY-MM-DD') AS cycle
+      FROM auto_finance.cards WHERE workspace_id = ${workspaceId}::uuid AND id = ${input.cardId}::uuid
+    `
+    if (!cycle) throw new FinancialInputError('Selecione um cartão deste espaço financeiro.')
+    const firstCycle = input.firstCycle ?? cycle.cycle
+    if (firstCycle < cycle.cycle) throw new FinancialInputError('A primeira parcela precisa estar no ciclo da compra ou em um ciclo posterior.')
+    const { count } = await transaction.cardInstallmentPlan.createMany({
+      data: {
+        workspaceId, id: input.id, cardId: input.cardId, description: input.description.trim(),
+        totalCents: BigInt(input.amountCents), installmentCount: input.installmentCount,
+        purchasedOn: sqlDate(input.occurredOn), firstCycle: sqlDate(firstCycle),
+      },
+      skipDuplicates: true,
+    })
+    return count === 1
   })
-  return count === 1
 }
 
 function createAdjustment(transaction: Prisma.TransactionClient, workspaceId: string, input: Omit<Prisma.FinancialAdjustmentCreateManyInput, 'workspaceId'>) {

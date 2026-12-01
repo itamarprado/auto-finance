@@ -4,6 +4,8 @@ import type { sessionUser } from '../auth/sessions.ts'
 import { balanceProjection } from '../database/balance-projection.ts'
 import { getCash } from '../database/cash.ts'
 import type { CashFilter } from '../database/cash.ts'
+import { editAccount, editCard, editHolder } from '../database/catalog-edits.ts'
+import type { AccountEdit, CardEdit, HolderEdit } from '../database/catalog-edits.ts'
 import { addInstallment, addPayment, addRefund, addTransfer, FinancialInputError, getInvoices, listInvoiceCycles, reversePayment } from '../database/invoices.ts'
 import type { InstallmentInput, PaymentInput, RefundInput, ReversalInput, TransferInput } from '../database/invoices.ts'
 import { addAccount, addCard, addEntry, addHolder, getCatalog, getStatement } from '../database/ledger.ts'
@@ -28,8 +30,12 @@ type RequireUser = (request: FastifyRequest, reply: FastifyReply) => ReturnType<
 const uuid = { type: 'string', pattern: '^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' }
 const date = { type: 'string', pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' }
 const name = { type: 'string', minLength: 1, maxLength: 120 }
+const editedName = { ...name, pattern: '\\S' }
 const money = { type: 'integer', maximum: Number.MAX_SAFE_INTEGER }
 const day = { type: 'integer', minimum: 1, maximum: 31 }
+const openingBalanceCents = { ...money, minimum: -Number.MAX_SAFE_INTEGER }
+const lastFour = { type: 'string', pattern: '^[0-9]{4}$' }
+const limitCents = { ...money, minimum: 0 }
 const entryKind = { type: 'string', enum: ['income', 'expense', 'purchase'] }
 const cycleMonth = { type: 'string', pattern: '^[0-9]{4}-[0-9]{2}-01$' }
 const description = { type: 'string', minLength: 1, maxLength: 160 }
@@ -61,6 +67,23 @@ function bodySchema(properties: Record<string, object>, required: string[]) {
   }
 }
 
+function editSchema(properties: Record<string, object>) {
+  const { bodyLimit, schema } = bodySchema(properties, [])
+  return {
+    bodyLimit,
+    preValidation: async (request: FastifyRequest, reply: FastifyReply) => {
+      const { body } = request
+      if (body && typeof body === 'object' && Object.keys(body).some((key) => !Object.hasOwn(properties, key))) {
+        return reply.code(400).send({ message: 'A edição contém campos que não podem ser alterados.' })
+      }
+    },
+    schema: {
+      params: { ...workspaceParamsSchema, required: ['workspaceId', 'id'], properties: { workspaceId: uuid, id: uuid } },
+      body: { ...schema.body, minProperties: 1 },
+    },
+  }
+}
+
 function validDate(value: string): boolean {
   if (value.startsWith('0000')) return false
   const parsed = new Date(`${value}T00:00:00Z`)
@@ -80,15 +103,18 @@ function decimalCents(value: string): string {
   return `${amount / 100n},${(amount % 100n).toString().padStart(2, '0')}`
 }
 
-async function save(reply: FastifyReply, id: string, write: () => Promise<boolean>) {
+async function save(reply: FastifyReply, id: string, write: () => Promise<boolean>, status = 201) {
   try {
-    if (await write()) return reply.code(201).send({ id })
+    if (await write()) return reply.code(status).send({ id })
     return reply.code(409).send({ message: 'O registro já foi recebido. Confira a lista antes de enviar novamente.' })
   } catch (error) {
     if (error instanceof FinancialInputError) return reply.code(error.status).send({ message: error.message })
     if (error instanceof Prisma.PrismaClientKnownRequestError) {
       if (error.code === 'P2003') return reply.code(422).send({ message: 'Selecione um vínculo deste espaço financeiro.' })
       const adapterError = error.meta?.driverAdapterError as { cause?: { originalCode?: string } } | undefined
+      if (error.code === 'P2039' && adapterError?.cause?.originalCode === '23503') {
+        return reply.code(422).send({ message: 'Selecione um vínculo deste espaço financeiro.' })
+      }
       if (error.code === 'P2004' || (error.code === 'P2039' && adapterError?.cause?.originalCode === '23514')) {
         return reply.code(422).send({ message: 'Confira os campos do registro.' })
       }
@@ -341,10 +367,14 @@ export function registerLedgerRoutes(routes: FastifyInstance, database: Pool, pr
       bodySchema({ id: uuid, name }, ['id', 'name']),
       (request, reply) => save(reply, request.body.id, () => addHolder(prisma, request.params.workspaceId, request.body)))
 
+    ledger.patch<{ Params: WorkspaceParams & { id: string }; Body: HolderEdit }>('/ledger/holders/:id',
+      editSchema({ name: editedName }), ({ params, body }, reply) =>
+        save(reply, params.id, () => editHolder(prisma, params.workspaceId, params.id, body), 200))
+
     ledger.post<{ Params: WorkspaceParams; Body: AccountInput }>('/ledger/accounts',
       bodySchema({
         id: uuid, holderId: uuid, name, kind: { type: 'string', enum: ['bank', 'cash'] },
-        openingBalanceCents: { ...money, minimum: -Number.MAX_SAFE_INTEGER },
+          openingBalanceCents,
         openingDate: date, includeInBalance: { type: 'boolean' },
       }, ['id', 'holderId', 'name', 'kind', 'openingBalanceCents', 'openingDate', 'includeInBalance']),
       async (request, reply) => {
@@ -352,13 +382,24 @@ export function registerLedgerRoutes(routes: FastifyInstance, database: Pool, pr
         return save(reply, request.body.id, () => addAccount(prisma, request.params.workspaceId, request.body))
       })
 
+    ledger.patch<{ Params: WorkspaceParams & { id: string }; Body: AccountEdit }>('/ledger/accounts/:id',
+      editSchema({ name: editedName, holderId: uuid, openingBalanceCents, openingDate: date, includeInBalance: { type: 'boolean' } }),
+      ({ params, body }, reply) => body.openingDate !== undefined && !validDate(body.openingDate)
+        ? invalidDate(reply) : save(reply, params.id, () => editAccount(prisma, params.workspaceId, params.id, body), 200))
+
     ledger.post<{ Params: WorkspaceParams; Body: CardInput }>('/ledger/cards',
       bodySchema({
         id: uuid, holderId: uuid, paymentAccountId: uuid, name,
-        lastFour: { type: 'string', pattern: '^[0-9]{4}$' },
-        limitCents: { ...money, minimum: 0 }, closingDay: day, dueDay: day,
+          lastFour,
+          limitCents, closingDay: day, dueDay: day,
       }, ['id', 'holderId', 'name', 'limitCents', 'closingDay', 'dueDay']),
       (request, reply) => save(reply, request.body.id, () => addCard(prisma, request.params.workspaceId, request.body)))
+
+    ledger.patch<{ Params: WorkspaceParams & { id: string }; Body: CardEdit }>('/ledger/cards/:id',
+      editSchema({
+        name: editedName, holderId: uuid, limitCents, closingDay: day, dueDay: day,
+        paymentAccountId: { anyOf: [uuid, { type: 'null' }] }, lastFour: { anyOf: [lastFour, { type: 'null' }] },
+      }), ({ params, body }, reply) => save(reply, params.id, () => editCard(prisma, params.workspaceId, params.id, body), 200))
 
     ledger.post<{ Params: WorkspaceParams; Body: EntryInput }>('/ledger/entries',
       bodySchema({

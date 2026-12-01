@@ -1,5 +1,6 @@
 import type { Pool } from 'pg'
 import type { PrismaClient } from '../generated/prisma/client.ts'
+import { withFinancialLock } from './transaction.ts'
 
 export interface HolderInput {
   id: string
@@ -209,26 +210,30 @@ export async function addAccount(prisma: PrismaClient, workspaceId: string, reco
 }
 
 export async function addCard(prisma: PrismaClient, workspaceId: string, record: CardInput): Promise<boolean> {
-  const { count } = await prisma.card.createMany({
-    data: {
-      workspaceId, id: record.id, holderId: record.holderId, paymentAccountId: record.paymentAccountId ?? null,
-      name: record.name.trim(), lastFour: record.lastFour ?? null, limitCents: BigInt(record.limitCents),
-      closingDay: record.closingDay, dueDay: record.dueDay,
-    },
-    skipDuplicates: true,
+  return withFinancialLock(prisma, workspaceId, async (transaction) => {
+    const { count } = await transaction.card.createMany({
+      data: {
+        workspaceId, id: record.id, holderId: record.holderId, paymentAccountId: record.paymentAccountId ?? null,
+        name: record.name.trim(), lastFour: record.lastFour ?? null, limitCents: BigInt(record.limitCents),
+        closingDay: record.closingDay, dueDay: record.dueDay,
+      },
+      skipDuplicates: true,
+    })
+    return count === 1
   })
-  return count === 1
 }
 
 export async function addEntry(prisma: PrismaClient, workspaceId: string, entry: EntryInput): Promise<boolean> {
   const card = entry.kind === 'purchase'
-  const { count } = await prisma.ledgerEntry.createMany({
-    data: {
-      workspaceId, id: entry.id, kind: entry.kind, accountId: card ? null : entry.instrumentId,
-      cardId: card ? entry.instrumentId : null, description: entry.description.trim(),
-      amountCents: BigInt(entry.amountCents), occurredOn: new Date(`${entry.occurredOn}T00:00:00Z`),
-    },
-    skipDuplicates: true,
+  return withFinancialLock(prisma, workspaceId, async (transaction) => {
+    const { count } = await transaction.ledgerEntry.createMany({
+      data: {
+        workspaceId, id: entry.id, kind: entry.kind, accountId: card ? null : entry.instrumentId,
+        cardId: card ? entry.instrumentId : null, description: entry.description.trim(),
+        amountCents: BigInt(entry.amountCents), occurredOn: new Date(`${entry.occurredOn}T00:00:00Z`),
+      },
+      skipDuplicates: true,
+    })
+    return count === 1
   })
-  return count === 1
 }

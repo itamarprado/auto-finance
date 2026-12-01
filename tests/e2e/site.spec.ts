@@ -157,6 +157,23 @@ test('cadastra titular, conta e cartão pela interface e filtra movimentações 
   await expect(projected).toContainText('R$ 669,60')
   await expect(projected.getByText(/Fatura de Cartão de teste/)).toHaveCount(1)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+
+  for (const [section, before, after] of [
+    ['Titulares', 'Pessoa de teste', 'Pessoa corrigida'],
+    ['Contas', 'Conta de teste', 'Conta corrigida'],
+    ['Cartões', 'Cartão de teste', 'Cartão corrigido'],
+  ]) {
+    await nav.getByRole('button', { name: section, exact: true }).click()
+    await page.getByRole('button', { name: `Editar ${before}`, exact: true }).click()
+    const name = dialog.getByLabel('Nome', { exact: true })
+    await expect(name).toHaveValue(before)
+    await name.fill(after)
+    await save()
+    await expect(page.getByRole('button', { name: `Editar ${after}`, exact: true })).toBeVisible()
+  }
+  await nav.getByRole('button', { name: 'Extrato', exact: true }).click()
+  await expect(page.getByRole('row', { name: /Compra sintética/ })).toContainText('Cartão corrigido')
+  await expect(page.getByRole('row', { name: /Compra sintética/ })).toContainText('Pessoa corrigida')
 })
 
 test('mantém filtros e navegação dentro do painel em desktop com fonte ampliada e em tela estreita', async ({ page }) => {
