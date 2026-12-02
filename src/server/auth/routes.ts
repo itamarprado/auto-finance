@@ -27,7 +27,8 @@ export function registerAccessRoutes(app: FastifyInstance, database: Pool, prism
       reply.header('Cache-Control', 'no-store')
       const host = request.headers.host ?? ''
       const origin = localHost.test(host) ? URL.parse(`${request.protocol}://${host}`)?.origin : undefined
-      if (!origin || (request.method === 'POST' && request.headers.origin !== origin)) {
+      const readOnly = request.method === 'GET' || request.method === 'HEAD'
+      if (!origin || (!readOnly && request.headers.origin !== origin)) {
         return reply.code(403).send({ message: 'Acesso permitido somente pela origem local da aplicação.' })
       }
     })

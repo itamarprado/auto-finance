@@ -4,7 +4,7 @@ import { currentMonthBounds } from '../domain/date.ts'
 import { formatBrlCents } from '../domain/money.ts'
 import type { LedgerCatalog, Statement } from '../server/database/ledger.ts'
 import { LedgerForm, RecordDialog, entryLabels, field, formLabels, sectionLabels } from './ledger-form.tsx'
-import type { LedgerSection } from './ledger-form.tsx'
+import type { CatalogRecord, CatalogSection, LedgerSection } from './ledger-form.tsx'
 import { CashView, InvoicesView } from './financial-view.tsx'
 import { defaultInvoiceRoute, readInvoiceRoute, writeInvoiceRoute } from './invoice-navigation.ts'
 import type { InvoiceRoute } from './invoice-navigation.ts'
@@ -178,28 +178,36 @@ function StatementView({ catalog, statement, filters, apply, loading, url, saveL
   )
 }
 
-function CatalogView({ section, catalog }: {
-  section: Exclude<LedgerSection, 'entries'>
+function CatalogView({ section, catalog, edit }: {
+  section: CatalogSection
   catalog: LedgerCatalog
+  edit: (record: CatalogRecord) => void
 }) {
   const holderNames = new Map(catalog.holders.map((holder) => [holder.id, holder.name]))
   const accountNames = new Map(catalog.accounts.map((account) => [account.id, account.name]))
   if (!catalog[section].length) return <div className="ledger-surface ledger-empty">Use “{formLabels[section]}” para iniciar os cadastros.</div>
 
+  function editButton(item: CatalogRecord) {
+    return <button type="button" className="ledger-text-action" aria-label={`Editar ${item.name}`}
+      onClick={() => edit(item)}>Editar</button>
+  }
+
   return (
     <ul className="ledger-catalog">
-      {section === 'holders' && catalog.holders.map((holder) => <li key={holder.id}><strong>{holder.name}</strong></li>)}
+      {section === 'holders' && catalog.holders.map((holder) => <li key={holder.id}><strong>{holder.name}</strong>{editButton(holder)}</li>)}
       {section === 'accounts' && catalog.accounts.map((account) => <li key={account.id}>
         <strong>{account.name}</strong>
         <span>{holderNames.get(account.holderId)} · {account.kind === 'bank' ? 'Conta bancária' : 'Carteira'}</span>
         <p>{formatBrlCents(account.balanceCents)}</p>
         <small>{account.includeInBalance ? 'Incluída no saldo consolidado' : 'Fora do saldo consolidado'}</small>
+        {editButton(account)}
       </li>)}
       {section === 'cards' && catalog.cards.map((card) => <li key={card.id}>
         <strong>{card.name}{card.lastFour ? ` · •••• ${card.lastFour}` : ''}</strong>
         <span>{holderNames.get(card.holderId)}{card.paymentAccountId ? ` · Pagamento por ${accountNames.get(card.paymentAccountId)}` : ''}</span>
         <p>{formatBrlCents(card.limitCents)} <small>de limite</small></p>
         <small>Fecha no dia {card.closingDay} · Vence no dia {card.dueDay}</small>
+        {editButton(card)}
       </li>)}
     </ul>
   )
@@ -218,7 +226,7 @@ export function Ledger({ workspace, databaseStatus, chooseWorkspace, logout, exp
   const [route, setRoute] = useState(readInvoiceRoute)
   const invoiceRoute = route?.workspaceId === workspace.id ? route : null
   const section: Screen = invoiceRoute ? 'invoices' : baseSection
-  const [form, setForm] = useState<LedgerSection | null>(null)
+  const [form, setForm] = useState<{ section: LedgerSection; edit?: CatalogRecord } | null>(null)
   const [filters, setFilters] = useState(initialFilters)
   const [data, setData] = useState<{ catalog: LedgerCatalog; statement: Statement } | null>(null)
   const [error, setError] = useState('')
@@ -293,7 +301,7 @@ export function Ledger({ workspace, databaseStatus, chooseWorkspace, logout, exp
       setNotice('Cadastre o titular e uma conta ou cartão antes do primeiro lançamento.')
       return
     }
-    setForm(section)
+    setForm({ section })
   }
 
   function saved() {
@@ -301,10 +309,12 @@ export function Ledger({ workspace, databaseStatus, chooseWorkspace, logout, exp
     setRevision((previous) => previous + 1)
   }
 
-  async function save(record: object, resource: LedgerSection | 'classifications' | null = form) {
+  async function save(record: object, target: { section: LedgerSection | 'classifications'; edit?: CatalogRecord } | null = form) {
+    if (!target) return
+    const resource = target.edit ? `${target.section}/${encodeURIComponent(target.edit.id)}` : target.section
     try {
       await ledgerRequest(`${url}/${resource}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(record),
+        method: target.edit ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(record),
       })
       setForm(null)
       saved()
@@ -314,6 +324,7 @@ export function Ledger({ workspace, databaseStatus, chooseWorkspace, logout, exp
       throw cause
     }
   }
+
 
   return (
     <div className="finance-shell">
@@ -343,7 +354,7 @@ export function Ledger({ workspace, databaseStatus, chooseWorkspace, logout, exp
         {sessionError && <p className="notice" role="alert">{sessionError}</p>}
         {error && <div className="notice" role="alert">{error} <button className="ledger-quiet" type="button" onClick={() => setRevision((value) => value + 1)}>Tentar novamente</button></div>}
         {data && section === 'entries' && <StatementView catalog={data.catalog} statement={data.statement} filters={filters}
-          apply={setFilters} loading={loading} url={url} saveLabels={(record) => save(record, 'classifications')} />}
+          apply={setFilters} loading={loading} url={url} saveLabels={(record) => save(record, { section: 'classifications' })} />}
         {data && invoiceRoute && <InvoicesView url={url} catalog={data.catalog} revision={revision} saved={saved} expireSession={expireSession}
           route={invoiceRoute} navigate={navigateInvoice} />}
         {data && section === 'cash' && <CashView url={url} catalog={data.catalog} revision={revision} saved={saved} expireSession={expireSession} />}
@@ -353,9 +364,11 @@ export function Ledger({ workspace, databaseStatus, chooseWorkspace, logout, exp
         {data && section === 'recurrences' && <RecurrencesView url={url} catalog={data.catalog} revision={revision} saved={saved} expireSession={expireSession} />}
         {data && section === 'forecast' && <ExpenseForecastView url={url} catalog={data.catalog} revision={revision} saved={saved} expireSession={expireSession} />}
         {data && section === 'projection' && <BalanceProjectionView url={url} revision={revision} expireSession={expireSession} />}
-        {data && isManualScreen(section) && section !== 'entries' && <CatalogView section={section} catalog={data.catalog} />}
+        {data && isManualScreen(section) && section !== 'entries' && <CatalogView section={section} catalog={data.catalog}
+          edit={(record) => { setNotice(''); setForm({ section, edit: record }) }} />}
         {!data && loading && <p className="ledger-surface ledger-empty">Carregando o espaço financeiro…</p>}
-        {data && form && <LedgerForm section={form} catalog={data.catalog} dismiss={() => setForm(null)} save={save} />}
+        {data && form && <LedgerForm key={form.edit?.id ?? form.section} section={form.section}
+          catalog={data.catalog} edit={form.edit} dismiss={() => setForm(null)} save={save} />}
       </main>
     </div>
   )
