@@ -45,6 +45,10 @@ function get(workspace: typeof owner, resource: string) {
   return app.inject({ url: `${workspace.url}/${resource}`, headers: workspace.headers })
 }
 
+function patch(workspace: typeof owner, resource: string, payload: object, headers = workspace.headers) {
+  return app.inject({ method: 'PATCH', url: `${workspace.url}/${resource}`, headers, payload })
+}
+
 beforeAll(async () => {
   await applyMigrations(migrator, await loadMigrations(new URL('../../database/migrations/', import.meta.url)))
   owner = await fixture('Espaço do extrato')
@@ -126,6 +130,84 @@ describe('cadastros e extrato', () => {
       limitCents: 9999, closingDay: 5, dueDay: 10,
     })
     expect(invalidCard.statusCode).toBe(400)
+  })
+
+  it('corrige cadastros e preserva os vínculos e as faturas já registradas', async () => {
+    const workspace = await fixture('Edição de cadastros')
+    const holder = randomUUID()
+    const account = randomUUID()
+    const card = randomUUID()
+    const create = async (resource: string, data: object) => {
+      const response = await post(workspace, resource, data)
+      expect(response.statusCode, response.body).toBe(201)
+    }
+    await create('holders', { id: holder, name: 'Titular inicial' })
+    await create('accounts', { id: account, holderId: holder, name: 'Conta inicial', kind: 'bank',
+      openingBalanceCents: 40000, openingDate: '2024-01-01', includeInBalance: true })
+    await create('cards', { id: card, holderId: holder, name: 'Cartão inicial', lastFour: '0123',
+      limitCents: 100000, closingDay: 15, dueDay: 20 })
+    expect((await patch(workspace, `accounts/${account}`, { openingBalanceCents: -1000, openingDate: '2024-02-01' })).statusCode).toBe(200)
+    expect((await patch(workspace, `cards/${card}`, { closingDay: 19, paymentAccountId: account, lastFour: null })).statusCode).toBe(200)
+    await create('entries', { id: randomUUID(), kind: 'purchase', instrumentId: card,
+      description: 'Compra preservada', amountCents: 1100, occurredOn: '2024-02-18' })
+    await create('entries', { id: randomUUID(), kind: 'income', instrumentId: account,
+      description: 'Receita preservada', amountCents: 3400, occurredOn: '2024-02-18' })
+    expect((await patch(workspace, `holders/${holder}`, { name: 'Titular corrigido' })).statusCode).toBe(200)
+    expect((await patch(workspace, `accounts/${account}`, { name: 'Caixa', includeInBalance: false })).statusCode).toBe(200)
+    expect((await patch(workspace, `cards/${card}`, { name: 'Crédito', limitCents: 150000, closingDay: 19 })).statusCode).toBe(200)
+    expect((await patch(workspace, `accounts/${account}`, { openingBalanceCents: 0 })).statusCode).toBe(409)
+    expect((await patch(workspace, `cards/${card}`, { closingDay: 17, name: 'Alteração conflitante' })).statusCode).toBe(409)
+    expect((await get(workspace, 'catalog')).json()).toMatchObject({
+      holders: [{ id: holder, name: 'Titular corrigido' }],
+      accounts: [{ id: account, holderId: holder, name: 'Caixa', includeInBalance: false, balanceCents: '2400' }],
+      cards: [{ id: card, holderId: holder, paymentAccountId: account, name: 'Crédito', lastFour: null, limitCents: '150000' }],
+    })
+    expect((await get(workspace, 'entries?from=2024-02-01&to=2024-02-29')).json()).toMatchObject({
+      count: 2, entries: expect.arrayContaining([
+        expect.objectContaining({ holderName: 'Titular corrigido', instrumentName: 'Crédito', amountCents: '1100' }),
+        expect.objectContaining({ holderName: 'Titular corrigido', instrumentName: 'Caixa', amountCents: '3400' }),
+      ]),
+    })
+    const invoices = await get(workspace, 'invoices?cycleMonth=2024-02-01')
+    expect(invoices.json()).toMatchObject({ summaries: [{ cardId: card, holderName: 'Titular corrigido',
+      closingOn: '2024-02-19', dueOn: '2024-02-20', chargeCents: '1100' }] })
+  })
+
+  it('protege as edições com sessão, origem local e vínculos do próprio espaço', async () => {
+    expect((await patch(owner, `holders/${holderId}`, { name: 'Outro nome' }, outsider.headers)).statusCode).toBe(404)
+    expect((await patch(outsider, `holders/${holderId}`, { name: 'Outro nome' })).statusCode).toBe(404)
+    expect((await patch(owner, `holders/${holderId}`, { name: 'Outro nome' }, { ...owner.headers, origin: 'https://example.com' })).statusCode).toBe(403)
+    expect((await patch(owner, `holders/${holderId}`, { name: 'Outro nome' }, { ...local, cookie: '' })).statusCode).toBe(401)
+    expect((await patch(owner, `accounts/${accountId}`, { kind: 'cash', name: 'Mudança inválida' })).statusCode).toBe(400)
+    expect((await patch(owner, `accounts/${accountId}`, {})).statusCode).toBe(400)
+    const foreignAccount = randomUUID()
+    const receiptHolder = randomUUID()
+    expect((await post(outsider, 'holders', { id: receiptHolder, name: 'Titular externo' })).statusCode).toBe(201)
+    expect((await post(outsider, 'accounts', { id: foreignAccount, holderId: receiptHolder, name: 'Conta externa', kind: 'bank',
+      openingBalanceCents: 0, openingDate: '2024-03-01', includeInBalance: false })).statusCode).toBe(201)
+    const card = randomUUID()
+    expect((await post(owner, 'cards', { id: card, holderId, name: 'Cartão novo', limitCents: 1000, closingDay: 2, dueDay: 8 })).statusCode).toBe(201)
+    expect((await patch(owner, `cards/${card}`, { paymentAccountId: foreignAccount })).statusCode).toBe(422)
+  })
+
+  it('serializa a mudança de saldo de abertura com o primeiro lançamento da conta', async () => {
+    const workspace = await fixture('Primeiro lançamento concorrente')
+    const holder = randomUUID()
+    const account = randomUUID()
+    expect((await post(workspace, 'holders', { id: holder, name: 'Titular da conta nova' })).statusCode).toBe(201)
+    expect((await post(workspace, 'accounts', { id: account, holderId: holder, kind: 'bank', name: 'Conta nova',
+      openingBalanceCents: 1000, openingDate: '2020-01-01', includeInBalance: true })).statusCode).toBe(201)
+
+    const [entry, edit] = await Promise.all([
+      post(workspace, 'entries', { id: randomUUID(), kind: 'income', instrumentId: account,
+        description: 'Receita concorrente', amountCents: 750, occurredOn: '2020-01-02' }),
+      patch(workspace, `accounts/${account}`, { openingBalanceCents: 2500 }),
+    ])
+    expect(entry.statusCode).toBe(201)
+    expect([200, 409]).toContain(edit.statusCode)
+    expect((await get(workspace, 'catalog')).json().accounts).toMatchObject([
+      { id: account, balanceCents: edit.statusCode === 200 ? '3250' : '1750' },
+    ])
   })
 
   it('preserva restrições do banco e trata pontuação nos registros e filtros como texto literal', async () => {

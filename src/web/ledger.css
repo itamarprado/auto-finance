@@ -260,6 +260,7 @@ body:has(.finance-shell) {
 .ledger-catalog li span, .ledger-catalog li small { color: var(--fin-muted); font-size: .82rem; }
 .ledger-catalog li p { margin: .35rem 0 0; font-size: 1.2rem; font-weight: 700; }
 .ledger-catalog li p small { font-weight: 400; }
+.ledger-catalog .ledger-text-action { justify-self: start; margin-top: .35rem; }
 
 .ledger-dialog {
   box-sizing: border-box;
